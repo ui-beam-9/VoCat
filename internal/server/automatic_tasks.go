@@ -15,6 +15,7 @@ import (
 
 	"vocat/internal/device"
 	"vocat/internal/exportproxy"
+	"vocat/internal/modem"
 	"vocat/internal/store"
 )
 
@@ -37,6 +38,10 @@ type automaticTaskExecutionError struct {
 func (value automaticTaskExecutionError) Error() string { return value.err.Error() }
 func (value automaticTaskExecutionError) Unwrap() error { return value.err }
 
+func automaticTaskCleanupFailure(taskErr, cleanupErr error) error {
+	return automaticTaskExecutionError{err: errors.Join(taskErr, cleanupErr), retryable: false}
+}
+
 type automaticTaskProgress func(string)
 
 type automaticTaskEnvironmentSnapshot struct {
@@ -57,6 +62,9 @@ func (s *Server) StartAutomaticTasks(ctx context.Context) {
 	}
 	scheduler := &automaticTaskScheduler{server: s, ctx: ctx, queues: make(map[string]chan store.AutomaticTaskRun)}
 	s.automaticTasks = scheduler
+	if err := s.store.DisableOutboundAutomaticTasks(ctx); err != nil {
+		s.logger.Warn("disable obsolete outbound call tasks", "error", err)
+	}
 	queued, err := s.store.RecoverAutomaticTaskRuns(ctx, time.Now().UTC())
 	if err != nil {
 		s.logger.Warn("recover automatic tasks", "error", err)
@@ -191,6 +199,48 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	}
 	progress("正在检查设备和 eSIM Profile")
 	config, entry, physicalID, revertState, err := s.ensureAutomaticTaskProfile(ctx, task, progress)
+	if err != nil && (!task.RevertProfile || !revertState.needed) {
+		return "", err
+	}
+	forwardFailure := err
+	var snapshot automaticTaskEnvironmentSnapshot
+	var targetPolicySaved bool
+	defer func() {
+		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(context.Background()), 90*time.Second)
+		defer cancelCleanup()
+
+		// Always ensure target profile's persistent policy in store is restored.
+		if targetPolicySaved {
+			if upsertErr := s.store.UpsertCardPolicy(cleanupContext, snapshot.policy); upsertErr != nil {
+				s.logger.Warn("persist target card policy", "error", upsertErr)
+				err = automaticTaskCleanupFailure(err, fmt.Errorf("restore target card policy: %w", upsertErr))
+			}
+		}
+
+		if task.RevertProfile && revertState.needed {
+			progress("正在切回执行前的 eSIM Profile")
+			if restoreErr := s.restoreAutomaticTaskProfile(task.DeviceID, revertState, forwardFailure != nil, progress); restoreErr != nil {
+				s.logger.Warn("automatic task failed to restore initial profile", "device_id", task.DeviceID, "error", restoreErr)
+				output = ""
+				err = automaticTaskCleanupFailure(err, restoreErr)
+				return
+			}
+			// The task action never ran and the original state is restored.
+			if forwardFailure != nil && ctx.Err() == nil {
+				err = automaticTaskExecutionError{err: forwardFailure, retryable: true}
+			}
+			return
+		}
+
+		if !targetPolicySaved {
+			return
+		}
+		progress("正在恢复该 Profile 原先保存的卡策略")
+		if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, snapshot); restoreErr != nil {
+			output = ""
+			err = automaticTaskCleanupFailure(err, fmt.Errorf("restore card policy: %w", restoreErr))
+		}
+	}()
 	if err != nil {
 		return "", err
 	}
@@ -201,66 +251,8 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	} else if policyErr != nil {
 		return "", fmt.Errorf("read saved card policy: %w", policyErr)
 	}
-	snapshot := automaticTaskEnvironmentSnapshot{config: config, policy: policy}
-	actionCompleted := false
-	defer func() {
-		cleanupContext, cancelCleanup := context.WithTimeout(context.WithoutCancel(context.Background()), 90*time.Second)
-		defer cancelCleanup()
-
-		// Always ensure target profile's persistent policy in store is restored.
-		if upsertErr := s.store.UpsertCardPolicy(cleanupContext, snapshot.policy); upsertErr != nil {
-			s.logger.Warn("persist target card policy", "error", upsertErr)
-		}
-
-		if task.RevertProfile && revertState.needed {
-			progress("正在切回执行前的 eSIM Profile")
-			_, _ = s.devices.SetFlight(cleanupContext, physicalID, true)
-			if switchBackErr := s.devices.ESIMSwitchProfile(cleanupContext, physicalID, revertState.initialICCID, revertState.initialAID); switchBackErr != nil {
-				s.logger.Warn("automatic task failed to revert to initial profile", "device_id", task.DeviceID, "initial_iccid", revertState.initialICCID, "error", switchBackErr)
-				_ = s.restoreAutomaticTaskEnvironment(physicalID, snapshot)
-				if err == nil {
-					output = ""
-					err = automaticTaskExecutionError{
-						err: fmt.Errorf("task finished, but failed to revert to previous profile %s: %w", revertState.initialICCID, switchBackErr),
-						retryable: false,
-					}
-				} else {
-					err = fmt.Errorf("%w; additionally failed to revert to previous profile %s: %v", err, revertState.initialICCID, switchBackErr)
-				}
-				return
-			}
-			if refreshSnap, verifyErr := s.devices.Refresh(cleanupContext, physicalID); verifyErr == nil && !strings.EqualFold(strings.TrimSpace(refreshSnap.ICCID), revertState.initialICCID) {
-				s.logger.Warn("revert verification failed", "expected", revertState.initialICCID, "actual", refreshSnap.ICCID)
-			}
-			progress("正在恢复原卡环境与网络策略")
-			if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, revertState.snapshot); restoreErr != nil {
-				s.logger.Warn("automatic task failed to restore initial profile environment", "device_id", task.DeviceID, "initial_iccid", revertState.initialICCID, "error", restoreErr)
-				if err == nil {
-					output = ""
-					err = automaticTaskExecutionError{
-						err: fmt.Errorf("reverted to profile %s, but failed to restore policy: %w", revertState.initialICCID, restoreErr),
-						retryable: false,
-					}
-				} else {
-					err = fmt.Errorf("%w; reverted to profile %s but policy restoration failed: %v", err, revertState.initialICCID, restoreErr)
-				}
-				return
-			}
-			return
-		}
-
-		progress("正在恢复该 Profile 原先保存的卡策略")
-		if restoreErr := s.restoreAutomaticTaskEnvironment(physicalID, snapshot); restoreErr != nil {
-			if err == nil && actionCompleted {
-				output = ""
-				err = automaticTaskExecutionError{err: fmt.Errorf("task completed but card policy restoration failed: %w", restoreErr), retryable: false}
-			} else if err == nil {
-				err = fmt.Errorf("restore card policy: %w", restoreErr)
-			} else {
-				err = fmt.Errorf("%w; card policy restoration also failed: %v", err, restoreErr)
-			}
-		}
-	}()
+	snapshot = automaticTaskEnvironmentSnapshot{config: config, policy: policy}
+	targetPolicySaved = true
 	if err := s.prepareAutomaticTaskEnvironment(ctx, &config, entry, physicalID, task, progress); err != nil {
 		return "", err
 	}
@@ -272,9 +264,6 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	case "sms":
 		progress("正在发送短信")
 		output, err = s.executeAutomaticSMS(ctx, task, payload)
-	case "call":
-		progress("正在发起通话")
-		output, err = s.executeAutomaticCall(ctx, task, payload)
 	case "cellular_attach":
 		output = "已注册蜂窝网络，未启用数据连接"
 	case "public_ip":
@@ -283,7 +272,6 @@ func (s *Server) executeAutomaticTask(ctx context.Context, task store.AutomaticT
 	default:
 		return "", fmt.Errorf("unsupported automatic task type %q", task.TaskType)
 	}
-	actionCompleted = err == nil
 	return output, err
 }
 
@@ -293,6 +281,58 @@ type automaticTaskRevertState struct {
 	initialICCID string
 	initialAID   string
 	snapshot     automaticTaskEnvironmentSnapshot
+}
+
+func (s *Server) restoreAutomaticTaskProfile(configuredID string, state automaticTaskRevertState, forwardFailed bool, progress automaticTaskProgress) error {
+	// Slow modems can require multiple command timeouts and a USB reset.
+	const profileRecoveryTimeout = 3 * time.Minute
+	var recoveryErr error
+	if forwardFailed {
+		if waiter, ok := s.devices.(esimRecoveryWaiter); ok {
+			// A lost switch reply can leave the device in detached recovery.
+			// Give that recovery its own budget before requesting another switch.
+			waitCtx, cancel := context.WithTimeout(context.Background(), profileRecoveryTimeout)
+			recoveryErr = waiter.WaitESIMRecovery(waitCtx, state.physicalID)
+			timedOut := waitCtx.Err()
+			cancel()
+			if timedOut != nil {
+				return fmt.Errorf("wait for forward profile recovery: %w", errors.Join(recoveryErr, timedOut))
+			}
+		}
+	}
+	_, physicalID, present := s.physicalForConfig(state.snapshot.config)
+	if !present {
+		return errors.Join(recoveryErr, errors.New("configured device is offline during profile restoration"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), profileRecoveryTimeout)
+	defer cancel()
+	alreadyOriginal := false
+	if forwardFailed {
+		if snap, err := s.devices.Refresh(ctx, physicalID); err == nil {
+			alreadyOriginal = strings.EqualFold(strings.TrimSpace(snap.ICCID), state.initialICCID)
+		}
+	}
+	if !alreadyOriginal {
+		if _, err := s.switchESIMProfile(ctx, configuredID, physicalID, state.initialICCID, state.initialAID); err != nil {
+			return errors.Join(recoveryErr, fmt.Errorf("failed to revert to original profile: %w", err))
+		}
+		_, physicalID, present = s.physicalForConfig(state.snapshot.config)
+		if !present {
+			return errors.New("configured device is offline after returning to original profile")
+		}
+		snap, err := s.devices.Refresh(ctx, physicalID)
+		if err != nil {
+			return fmt.Errorf("verify original profile restoration: %w", err)
+		}
+		if !strings.EqualFold(strings.TrimSpace(snap.ICCID), state.initialICCID) {
+			return errors.New("active profile does not match original profile")
+		}
+	}
+	progress("正在恢复原卡环境与网络策略")
+	if err := s.restoreAutomaticTaskEnvironment(physicalID, state.snapshot); err != nil {
+		return fmt.Errorf("restore original profile policy: %w", err)
+	}
+	return nil
 }
 
 func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.AutomaticTask, progress automaticTaskProgress) (store.Device, device.Device, string, automaticTaskRevertState, error) {
@@ -312,6 +352,21 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 		return config, entry, physicalID, automaticTaskRevertState{}, nil
 	}
 
+	if task.RevertProfile {
+		live, err := s.devices.Refresh(ctx, physicalID)
+		if err != nil {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify original profile before switching: %w", err)
+		}
+		initialICCID = strings.TrimSpace(live.ICCID)
+		if initialICCID == "" {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("cannot switch eSIM profile without a verified original ICCID")
+		}
+		entry.Snapshot = &live
+		if strings.EqualFold(initialICCID, strings.TrimSpace(task.ProfileICCID)) {
+			return config, entry, physicalID, automaticTaskRevertState{}, nil
+		}
+	}
+
 	initialPolicy, policyErr := s.store.CardPolicy(ctx, initialICCID)
 	if errors.Is(policyErr, store.ErrNotFound) {
 		initialPolicy = defaultCardPolicy(initialICCID)
@@ -321,15 +376,22 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 	initialSnapshot := automaticTaskEnvironmentSnapshot{config: config, policy: initialPolicy}
 
 	var initialAID string
-	if info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID); infoErr == nil {
+	info, infoErr := s.devices.ESIMListProfiles(ctx, physicalID)
+	if task.RevertProfile && infoErr != nil {
+		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify original eSIM profile in profile list: %w", infoErr)
+	}
+	if infoErr == nil {
+		foundOriginal := false
 		for _, p := range info.Profiles {
 			if strings.EqualFold(strings.TrimSpace(p.ICCID), initialICCID) {
-				initialAID = strings.TrimSpace(p.AID)
+				// Profile.AID is the ISD-P application, not the ISD-R manager.
+				initialAID = strings.TrimSpace(info.AID)
+				foundOriginal = true
 				break
 			}
 		}
-		if initialAID == "" {
-			initialAID = strings.TrimSpace(info.AID)
+		if task.RevertProfile && !foundOriginal {
+			return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("original ICCID is not in the eSIM profile list")
 		}
 	}
 
@@ -381,18 +443,18 @@ func (s *Server) ensureAutomaticTaskProfile(ctx context.Context, task store.Auto
 		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("enter airplane mode before profile switch: %w", err)
 	}
 	if err := s.devices.ESIMSwitchProfile(ctx, physicalID, task.ProfileICCID, task.ProfileAID); err != nil {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("switch eSIM profile: %w", err)
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: fmt.Errorf("switch eSIM profile: %w", err), retryable: false}
 	}
 	entry, physicalID, present = s.physicalForConfig(config)
 	if !present {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, errors.New("device did not recover after profile switch")
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: errors.New("device did not recover after profile switch"), retryable: false}
 	}
 	snapshot, err := s.devices.Refresh(ctx, physicalID)
 	if err != nil {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("verify switched profile: %w", err)
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: fmt.Errorf("verify switched profile: %w", err), retryable: false}
 	}
 	if !strings.EqualFold(strings.TrimSpace(snapshot.ICCID), strings.TrimSpace(task.ProfileICCID)) {
-		return store.Device{}, device.Device{}, "", automaticTaskRevertState{}, fmt.Errorf("profile verification failed: current ICCID is %s", firstNonEmpty(snapshot.ICCID, "unavailable"))
+		return store.Device{}, device.Device{}, "", revertState, automaticTaskExecutionError{err: errors.New("active profile does not match the requested profile"), retryable: false}
 	}
 	dataRuntime.invalidate(config.ID, false, "disabled", "")
 	switchCompleted = true
@@ -609,26 +671,6 @@ func automaticSMSRetrySafe(body []byte) bool {
 	return payload.Data.PartsAttempted == 0 && payload.Data.PartsAccepted == 0
 }
 
-func (s *Server) executeAutomaticCall(ctx context.Context, task store.AutomaticTask, payload automaticTaskPayload) (string, error) {
-	config, err := s.store.Device(ctx, task.DeviceID)
-	if err != nil {
-		return "", err
-	}
-	_, physicalID, present := s.physicalForConfig(config)
-	if !present {
-		return "", errors.New("configured device is offline")
-	}
-	body, _ := json.Marshal(map[string]any{"number": payload.Phone, "duration_seconds": payload.DurationSeconds})
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/devices/calls/dial", bytes.NewReader(body))
-	request.Header.Set("Content-Type", "application/json")
-	s.handleCallAction(recorder, request, config, physicalID, "dial")
-	if recorder.Code < 200 || recorder.Code >= 300 {
-		return "", fmt.Errorf("dial failed (HTTP %d): %s", recorder.Code, compactAutomaticResponse(recorder.Body.Bytes()))
-	}
-	return fmt.Sprintf("已拨打 %s，将在 %d 秒后自动挂断", payload.Phone, payload.DurationSeconds), nil
-}
-
 func (s *Server) executeAutomaticPublicIP(ctx context.Context, config store.Device, iccid string) (string, error) {
 	if strings.TrimSpace(config.Interface) == "" {
 		return "", errors.New("device has no cellular network interface")
@@ -804,7 +846,7 @@ func (s *Server) handleAutomaticTasks(w http.ResponseWriter, r *http.Request) {
 		if !s.developerActive(r.Context()) {
 			visible := tasks[:0]
 			for _, task := range tasks {
-				if validateAutomaticTaskAvailability(false, task.TaskType, task.Environment) == nil {
+				if task.TaskType == "call" || validateAutomaticTaskAvailability(false, task.TaskType, task.Environment) == nil {
 					visible = append(visible, task)
 				}
 			}
@@ -814,7 +856,7 @@ func (s *Server) handleAutomaticTasks(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		task, err := s.decodeAutomaticTask(r, 0)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
+			writeAutomaticTaskInputError(w, err)
 			return
 		}
 		saved, err := s.store.SaveAutomaticTask(r.Context(), task)
@@ -834,7 +876,7 @@ func (s *Server) handleAutomaticTask(w http.ResponseWriter, r *http.Request, id 
 	case http.MethodPut:
 		task, err := s.decodeAutomaticTask(r, id)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
+			writeAutomaticTaskInputError(w, err)
 			return
 		}
 		saved, err := s.store.SaveAutomaticTask(r.Context(), task)
@@ -853,6 +895,14 @@ func (s *Server) handleAutomaticTask(w http.ResponseWriter, r *http.Request, id 
 		w.Header().Set("Allow", "PUT, DELETE")
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
 	}
+}
+
+func writeAutomaticTaskInputError(w http.ResponseWriter, err error) {
+	if errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+		writeOutboundVoiceDisabled(w)
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_automatic_task", err.Error())
 }
 
 func (s *Server) handleAutomaticTaskRuns(w http.ResponseWriter, r *http.Request) {
@@ -881,13 +931,21 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 	if !requireMethod(w, r, http.MethodPost) {
 		return
 	}
-	if s.automaticTasks == nil {
-		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable", "automatic task scheduler is unavailable")
-		return
-	}
 	task, err := s.store.AutomaticTask(r.Context(), id)
 	if err != nil {
 		s.writeStoreError(w, err)
+		return
+	}
+	if err := validateAutomaticTaskAvailability(s.developerActive(r.Context()), task.TaskType, task.Environment); err != nil {
+		if errors.Is(err, modem.ErrOutboundVoiceDisabled) {
+			writeOutboundVoiceDisabled(w)
+			return
+		}
+		writeError(w, http.StatusNotFound, "task_unavailable", err.Error())
+		return
+	}
+	if s.automaticTasks == nil {
+		writeError(w, http.StatusServiceUnavailable, "scheduler_unavailable", "automatic task scheduler is unavailable")
 		return
 	}
 	config, err := s.store.Device(r.Context(), task.DeviceID)
@@ -897,10 +955,6 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 	}
 	if err := validateAutomaticTaskDeviceCapabilities(config, task.TaskType, task.Environment); err != nil {
 		writeError(w, http.StatusConflict, "wifi_calling_only_device", err.Error())
-		return
-	}
-	if err := validateAutomaticTaskAvailability(s.developerActive(r.Context()), task.TaskType, task.Environment); err != nil {
-		writeError(w, http.StatusNotFound, "task_unavailable", err.Error())
 		return
 	}
 	run, err := s.store.QueueAutomaticTaskNow(r.Context(), task)
@@ -914,17 +968,17 @@ func (s *Server) handleAutomaticTaskRunNow(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.AutomaticTask, error) {
 	var request struct {
-		Name         string               `json:"name"`
-		Enabled      bool                 `json:"enabled"`
-		DeviceID     string               `json:"device_id"`
-		ProfileICCID string               `json:"profile_iccid"`
-		ProfileAID   string               `json:"profile_aid"`
-		TaskType     string               `json:"task_type"`
-		Environment  string               `json:"environment"`
-		IntervalDays int                  `json:"interval_days"`
-		StartDate    string               `json:"start_date"`
-		RunTime      string               `json:"run_time"`
-		Timezone     string               `json:"timezone"`
+		Name               string               `json:"name"`
+		Enabled            bool                 `json:"enabled"`
+		DeviceID           string               `json:"device_id"`
+		ProfileICCID       string               `json:"profile_iccid"`
+		ProfileAID         string               `json:"profile_aid"`
+		TaskType           string               `json:"task_type"`
+		Environment        string               `json:"environment"`
+		IntervalDays       int                  `json:"interval_days"`
+		StartDate          string               `json:"start_date"`
+		RunTime            string               `json:"run_time"`
+		Timezone           string               `json:"timezone"`
 		RetryCount         int                  `json:"retry_count"`
 		Notify             bool                 `json:"notify"`
 		RevertProfile      *bool                `json:"revert_profile"`
@@ -937,6 +991,19 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 	request.Name, request.DeviceID = strings.TrimSpace(request.Name), strings.TrimSpace(request.DeviceID)
 	request.ProfileICCID, request.ProfileAID = strings.TrimSpace(request.ProfileICCID), strings.TrimSpace(request.ProfileAID)
 	request.TaskType, request.Environment = strings.ToLower(strings.TrimSpace(request.TaskType)), strings.ToLower(strings.TrimSpace(request.Environment))
+	if request.TaskType == "call" {
+		if id == 0 || request.Enabled {
+			return store.AutomaticTask{}, modem.ErrOutboundVoiceDisabled
+		}
+		previous, err := s.store.AutomaticTask(r.Context(), id)
+		if err != nil || previous.TaskType != "call" {
+			return store.AutomaticTask{}, modem.ErrOutboundVoiceDisabled
+		}
+		// Legacy voice tasks may be disabled without rewriting their details,
+		// even when their original device or profile is no longer present.
+		previous.Enabled = false
+		return previous, nil
+	}
 	if request.Name == "" || request.DeviceID == "" || request.ProfileICCID == "" {
 		return store.AutomaticTask{}, errors.New("name, device, and eSIM profile are required")
 	}
@@ -947,7 +1014,7 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 	if request.Environment != "vowifi" && request.Environment != "cellular" {
 		return store.AutomaticTask{}, errors.New("environment must be vowifi or cellular")
 	}
-	if request.TaskType != "sms" && request.TaskType != "call" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" {
+	if request.TaskType != "sms" && request.TaskType != "public_ip" && request.TaskType != "cellular_attach" {
 		return store.AutomaticTask{}, errors.New("unsupported task type")
 	}
 	if request.TaskType == "public_ip" && request.Environment != "cellular" {
@@ -969,9 +1036,6 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 		if blocked, reason := device.BlockedSMSDestination(request.Payload.Phone); blocked {
 			return store.AutomaticTask{}, errors.New(reason)
 		}
-	}
-	if request.TaskType == "call" && (!validDialNumber(request.Payload.Phone) || request.Payload.DurationSeconds < 1 || request.Payload.DurationSeconds > 600) {
-		return store.AutomaticTask{}, errors.New("call phone is required and automatic hang-up must be 1-600 seconds")
 	}
 	request.Timezone = strings.TrimSpace(request.Timezone)
 	if request.Timezone == "" {
@@ -1006,6 +1070,9 @@ func (s *Server) decodeAutomaticTask(r *http.Request, id int64) (store.Automatic
 }
 
 func validateAutomaticTaskAvailability(available bool, taskType, environment string) error {
+	if taskType == "call" {
+		return modem.ErrOutboundVoiceDisabled
+	}
 	if taskType == "cellular_attach" && environment != "cellular" {
 		return errors.New("cellular registration tasks must use cellular direct mode")
 	}
@@ -1022,8 +1089,8 @@ func validateAutomaticTaskDeviceCapabilities(config store.Device, taskType, envi
 	if environment != "vowifi" {
 		return errors.New("USB SIM reader tasks must use the VoWiFi environment")
 	}
-	if taskType != "sms" && taskType != "call" {
-		return errors.New("USB SIM readers support only VoWiFi SMS and call tasks")
+	if taskType != "sms" {
+		return errors.New("USB SIM readers support only VoWiFi SMS tasks")
 	}
 	return nil
 }

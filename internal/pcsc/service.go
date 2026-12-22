@@ -121,7 +121,7 @@ func (service *Service) Snapshot(ctx context.Context, selector Selector, pin str
 	if err != nil {
 		return Snapshot{}, err
 	}
-	reader, ok := matchReader(readers, selector)
+	reader, ok := MatchReader(readers, selector)
 	if !ok {
 		return Snapshot{}, ErrReaderNotFound
 	}
@@ -248,20 +248,45 @@ func (service *Service) AuthenticateWithPreference(
 	return parseAKAResponse(data)
 }
 
-func matchReader(readers []Reader, selector Selector) (Reader, bool) {
+// ReaderMatchScore ranks full PC/SC names above USB topology. A diagnostic USB
+// placeholder has no authoritative PC/SC name, so only its path can match.
+func ReaderMatchScore(reader Reader, selector Selector) int {
 	path := strings.TrimSpace(selector.USBPath)
 	name := strings.TrimSpace(selector.ReaderName)
+	readerName := strings.TrimSpace(reader.Name)
+	if name != "" && readerName != "" && reader.DiscoveryIssue == "" && readerName != name {
+		return 0
+	}
+	score := 0
+	if name != "" && readerName == name && reader.DiscoveryIssue == "" {
+		score += 300
+	}
+	if path != "" && reader.USBPath == path {
+		score += 100
+	}
+	return score
+}
+
+// MatchReader selects an exact name/path pair first, then a unique full name
+// after a USB port move. Equally strong matches require explicit disambiguation.
+func MatchReader(readers []Reader, selector Selector) (Reader, bool) {
+	var best Reader
+	bestScore := 0
+	ambiguous := false
 	for _, reader := range readers {
-		if path != "" && reader.USBPath == path {
-			return reader, true
+		score := ReaderMatchScore(reader, selector)
+		if score > bestScore {
+			best = reader
+			bestScore = score
+			ambiguous = false
+		} else if score > 0 && score == bestScore {
+			ambiguous = true
 		}
 	}
-	for _, reader := range readers {
-		if name != "" && reader.Name == name {
-			return reader, true
-		}
+	if bestScore == 0 || ambiguous {
+		return Reader{}, false
 	}
-	return Reader{}, false
+	return best, true
 }
 
 func readIdentity(ctx context.Context, card Card, pin string) (Identity, error) {
@@ -310,6 +335,12 @@ func readIdentity(ctx context.Context, card Card, pin string) (Identity, error) 
 	}
 	if _, selectErr := selectApplication(ctx, card, aid); selectErr == nil {
 		identity.SMSC = readSMSC(ctx, card)
+	}
+	if _, selectErr := selectApplication(ctx, card, aid); selectErr == nil {
+		identity.GID1 = readGroupID(ctx, card, []byte{0x6F, 0x3E})
+	}
+	if _, selectErr := selectApplication(ctx, card, aid); selectErr == nil {
+		identity.GID2 = readGroupID(ctx, card, []byte{0x6F, 0x3F})
 	}
 	return identity, nil
 }
@@ -417,12 +448,20 @@ func selectMF(ctx context.Context, card Card) error {
 }
 
 func selectFile(ctx context.Context, card Card, fileID []byte) error {
+	_, err := selectFileWithFCP(ctx, card, fileID)
+	return err
+}
+
+func selectFileWithFCP(ctx context.Context, card Card, fileID []byte) ([]byte, error) {
 	if len(fileID) != 2 {
-		return errors.New("pcsc: invalid file identifier")
+		return nil, errors.New("pcsc: invalid file identifier")
 	}
 	apdu := []byte{0x00, 0xA4, 0x00, 0x04, 0x02, fileID[0], fileID[1], 0x00}
-	_, sw, err := card.Transmit(ctx, apdu)
-	return requireStatus("select file", sw, err)
+	data, sw, err := card.Transmit(ctx, apdu)
+	if err := requireStatus("select file", sw, err); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 func selectApplication(ctx context.Context, card Card, aid []byte) ([]byte, error) {
@@ -654,6 +693,38 @@ func readSPN(ctx context.Context, card Card) string {
 		return ""
 	}
 	return strings.TrimSpace(strings.TrimRight(string(data[1:]), "\x00\xFF"))
+}
+
+func readGroupID(ctx context.Context, card Card, fileID []byte) string {
+	fcp, err := selectFileWithFCP(ctx, card, fileID)
+	if err != nil {
+		return ""
+	}
+	length := 256
+	if sizeBytes := findTLV(fcp, 0x80); len(sizeBytes) > 0 {
+		parsed := 0
+		for _, b := range sizeBytes {
+			parsed = (parsed << 8) | int(b)
+		}
+		if parsed > 0 && parsed <= 256 {
+			length = parsed
+		}
+	}
+	data, err := readBinary(ctx, card, length)
+	if err != nil || len(data) == 0 {
+		return ""
+	}
+	allPadding := true
+	for _, b := range data {
+		if b != 0xFF {
+			allPadding = false
+			break
+		}
+	}
+	if allPadding {
+		return ""
+	}
+	return strings.ToUpper(hex.EncodeToString(data))
 }
 
 func readSMSC(ctx context.Context, card Card) string {

@@ -91,6 +91,9 @@ func sendAutomaticTaskNotification(ctx context.Context, channel string, config m
 	if channel == "meow" {
 		return sendMeowNotification(ctx, config, &message.Task.DeviceID, message.Title, message.DetailText())
 	}
+	if channel == "qqbot" {
+		return sendQQBotNotification(ctx, config, &message.Task.DeviceID, message.Title, message.DetailText())
+	}
 	switch channel {
 	case "telegram":
 		return sendTelegramTextNotification(ctx, config, message.Task.DeviceID, message.Text)
@@ -135,37 +138,8 @@ func sendTelegramTextNotification(ctx context.Context, config map[string]any, de
 }
 
 func sendBarkTextNotification(ctx context.Context, config map[string]any, deviceID, title, text string) error {
-	destinations := notificationDestinations(config, deviceID)
-	if len(destinations) == 0 {
-		return nil
-	}
-	client, err := restrictedHTTPClient(ctx, 8*time.Second, "")
-	if err != nil {
-		return err
-	}
-	payload := map[string]any{"title": title, "body": text}
-	for _, field := range []string{"group", "icon", "level"} {
-		if value := configString(config, field); value != "" {
-			payload[field] = value
-		}
-	}
-	encoded, _ := json.Marshal(payload)
-	for _, destination := range destinations {
-		parsed, err := validateOutboundURL(ctx, destination, false)
-		if err != nil {
-			return err
-		}
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, parsed.String(), bytes.NewReader(encoded))
-		if err != nil {
-			return err
-		}
-		request.Header.Set("Content-Type", "application/json; charset=utf-8")
-		request.Header.Set("User-Agent", "vocat-automatic-task/1")
-		if err := performNotificationRequest(client, request, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sendBarkNotification(ctx, config, notificationDestinations(config, deviceID),
+		title, text, "vocat-automatic-task/1", 8*time.Second)
 }
 
 func sendPushplusTextNotification(ctx context.Context, config map[string]any, deviceID, title, text string) error {
@@ -214,14 +188,23 @@ func sendAutomaticTaskWebhook(ctx context.Context, config map[string]any, messag
 	if !notificationMatchesDevice(configStrings(config, "device_ids"), message.Task.DeviceID) {
 		return nil
 	}
-	payload, _ := json.Marshal(map[string]any{
-		"event": "automatic_task.completed", "message": message.Text,
-		"timestamp": message.Time.UTC().Format(time.RFC3339), "task_id": message.Task.ID,
-		"task_name": message.Task.Name, "device_id": message.Task.DeviceID,
-		"task_type": message.Task.TaskType, "environment": message.Task.Environment,
-		"status": message.Run.Status, "attempts": message.Run.Attempts,
-		"output": message.Run.Output, "error": message.Run.Error,
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookAutomaticTaskValues(message))
+		if err != nil {
+			return err
+		}
+	} else {
+		payload, _ = json.Marshal(map[string]any{
+			"event": "automatic_task.completed", "message": message.Text,
+			"timestamp": message.Time.UTC().Format(time.RFC3339), "task_id": message.Task.ID,
+			"task_name": message.Task.Name, "device_id": message.Task.DeviceID,
+			"task_type": message.Task.TaskType, "environment": message.Task.Environment,
+			"status": message.Run.Status, "attempts": message.Run.Attempts,
+			"output": message.Run.Output, "error": message.Run.Error,
+		})
+	}
 	client, err := restrictedHTTPClient(ctx, durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second), "")
 	if err != nil {
 		return err

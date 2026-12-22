@@ -103,8 +103,6 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 			"category", "call",
 			"event", "call.incoming",
 			"device_id", notification.DeviceID,
-			"caller", notification.Caller,
-			"called", notification.Called,
 			"transport", notification.Environment,
 		)
 	}
@@ -112,7 +110,7 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 	dedupKey := fmt.Sprintf("%s:%s", notification.DeviceID, notification.Caller)
 	if shouldSuppressDuplicateCall(dedupKey, notification.Time, callDeduplicationWindow) {
 		if s.logger != nil {
-			s.logger.Debug("suppressed duplicate incoming call notification", "category", "call", "device_id", notification.DeviceID, "caller", notification.Caller)
+			s.logger.Debug("suppressed duplicate incoming call notification", "category", "call", "device_id", notification.DeviceID)
 		}
 		return
 	}
@@ -147,7 +145,7 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 		}
 		if err := sendCallNotification(destCtx, channel, config, notification); err != nil {
 			if s.logger != nil {
-				s.logger.Warn("send incoming call notification", "category", "call", "channel", channel, "device_id", notification.DeviceID, "caller", notification.Caller, "raw_error", err)
+				s.logger.Warn("send incoming call notification", "category", "call", "channel", channel, "device_id", notification.DeviceID, "error_type", fmt.Sprintf("%T", err))
 			}
 		}
 	}
@@ -157,6 +155,9 @@ func (s *Server) NotifyIncomingCall(ctx context.Context, notification IncomingCa
 func sendCallNotification(ctx context.Context, channel string, config map[string]any, message IncomingCallNotification) error {
 	if channel == "meow" {
 		return sendMeowNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
+	}
+	if channel == "qqbot" {
+		return sendQQBotNotification(ctx, config, &message.DeviceID, message.Title(), message.DetailText())
 	}
 	switch channel {
 	case "telegram":
@@ -179,28 +180,24 @@ func sendCallNotification(ctx context.Context, channel string, config map[string
 }
 
 func renderCallWebhookTemplate(template string, message IncomingCallNotification) string {
-	rendered := message.Text()
-	if strings.TrimSpace(template) != "" {
-		replacements := map[string]string{
-			"{{text}}":         rendered,
-			"{{content}}":      message.DetailText(),
-			"{{event}}":        "call.received",
-			"{{timestamp}}":    message.Time.UTC().Format(time.RFC3339),
-			"{{time}}":         message.Time.Local().Format("2006-01-02 15:04:05"),
-			"{{number}}":       message.Caller,
-			"{{caller}}":       message.Caller,
-			"{{called}}":       message.Called,
-			"{{device_id}}":    message.DeviceID,
-			"{{device_name}}":  message.DeviceName,
-			"{{device_label}}": message.DeviceLabel,
-			"{{environment}}":  message.Environment,
-		}
-		for placeholder, value := range replacements {
-			template = strings.ReplaceAll(template, placeholder, value)
-		}
-		return template
+	if strings.TrimSpace(template) == "" {
+		return message.Text()
 	}
-	return rendered
+	return strings.NewReplacer(
+		"{{title}}", message.Title(),
+		"{{text}}", message.Text(),
+		"{{content}}", message.DetailText(),
+		"{{event}}", "call.received",
+		"{{timestamp}}", message.Time.UTC().Format(time.RFC3339),
+		"{{time}}", message.Time.Local().Format("2006-01-02 15:04:05"),
+		"{{number}}", message.Caller,
+		"{{caller}}", message.Caller,
+		"{{called}}", message.Called,
+		"{{device_id}}", message.DeviceID,
+		"{{device_name}}", message.DeviceName,
+		"{{device_label}}", message.DeviceLabel,
+		"{{environment}}", message.Environment,
+	).Replace(template)
 }
 
 func sendCallWebhookNotification(ctx context.Context, config map[string]any, message IncomingCallNotification) error {
@@ -208,18 +205,27 @@ func sendCallWebhookNotification(ctx context.Context, config map[string]any, mes
 		return nil
 	}
 	template := configString(config, "text_template")
-	rendered := renderCallWebhookTemplate(template, message)
-	payload, _ := json.Marshal(map[string]any{
-		"event":        "call.received",
-		"message":      rendered,
-		"timestamp":    message.Time.UTC().Format(time.RFC3339),
-		"device_id":    message.DeviceID,
-		"device_name":  message.DeviceName,
-		"device_label": message.DeviceLabel,
-		"caller":       message.Caller,
-		"called":       message.Called,
-		"environment":  message.Environment,
-	})
+	var payload []byte
+	if payloadTemplate := strings.TrimSpace(configString(config, "payload_template")); payloadTemplate != "" {
+		var err error
+		payload, err = renderWebhookPayload(payloadTemplate, webhookCallValues(template, message))
+		if err != nil {
+			return err
+		}
+	} else {
+		rendered := renderCallWebhookTemplate(template, message)
+		payload, _ = json.Marshal(map[string]any{
+			"event":        "call.received",
+			"message":      rendered,
+			"timestamp":    message.Time.UTC().Format(time.RFC3339),
+			"device_id":    message.DeviceID,
+			"device_name":  message.DeviceName,
+			"device_label": message.DeviceLabel,
+			"caller":       message.Caller,
+			"called":       message.Called,
+			"environment":  message.Environment,
+		})
+	}
 	timeout := durationMilliseconds(configInt(config, "timeout_ms"), 5*time.Second)
 	client, err := restrictedHTTPClient(ctx, timeout, "")
 	if err != nil {
@@ -286,85 +292,6 @@ func larkCallValues(message IncomingCallNotification) larkTemplateValues {
 		"device_name":  message.DeviceName,
 		"device_label": message.DeviceLabel,
 		"time":         message.Time.Local().Format("2006-01-02 15:04:05"),
-	}
-}
-
-// StartCellularCallMonitor scans physical modems for incoming calls in cellular mode.
-func (s *Server) StartCellularCallMonitor(ctx context.Context) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	ticker := time.NewTicker(cellularCallMonitorInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.pollCellularCalls(ctx)
-		}
-	}
-}
-
-func (s *Server) pollCellularCalls(ctx context.Context) {
-	devices, err := s.store.ListDevices(ctx)
-	if err != nil {
-		return
-	}
-	for _, config := range devices {
-		// Native 410 firmware has no supported cellular call interface. Its
-		// VoWiFi calls arrive through SIP; polling CLCC while SIM/IMS is starting
-		// only produces ERROR and incorrectly poisons the modem health state.
-		if store.NormalizeDeviceType(config.DeviceType) == store.DeviceTypeWiFi410 {
-			continue
-		}
-		// If VoWiFi is active, incoming calls are handled directly by SIP INVITE in real time.
-		if s.callTransport(config.ID) == "vowifi" {
-			continue
-		}
-		entry, physicalID, present := s.physicalForConfig(config)
-		if !present {
-			continue
-		}
-		// The capability check runs under the same budget as the query it
-		// guards: a device busy with a long operator scan must not stall the
-		// polling of the devices that follow.
-		pollCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		if !s.supportsCLCC(pollCtx, physicalID) {
-			cancel()
-			// The firmware has no call-list implementation; polling would
-			// burn a control-channel round trip every cycle. Call state only
-			// arrives through the modem's own notifications.
-			continue
-		}
-		response, err := s.devices.ExecuteAT(pollCtx, physicalID, "AT+CLCC")
-		cancel()
-		if err != nil || !response.OK() {
-			continue
-		}
-		calls := parseCLCC(response)
-		for _, call := range calls {
-			if isIncomingVoiceCLCC(call) {
-				caller, _ := call["number"].(string)
-				if caller == "" {
-					caller = "未知号码"
-				}
-				called := ""
-				if entry.Snapshot != nil {
-					called = entry.Snapshot.Phone.Number
-				}
-				s.NotifyIncomingCall(ctx, IncomingCallNotification{
-					DeviceID:    config.ID,
-					DeviceName:  strings.TrimSpace(config.Name),
-					DeviceLabel: firstNonEmpty(config.Name, config.ID, "--"),
-					Caller:      caller,
-					Called:      firstNonEmpty(called, "--"),
-					Time:        time.Now().UTC(),
-					Environment: "cellular",
-				})
-			}
-		}
 	}
 }
 

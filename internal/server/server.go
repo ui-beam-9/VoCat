@@ -60,45 +60,57 @@ type Options struct {
 
 // Server is the single HTTP handler for the JSON API and embedded SPA.
 type Server struct {
-	store                     *store.Store
-	auth                      *auth.Service
-	sso                       *sso.Service
-	ssoLimiter                *ssoRateLimiter
-	devices                   DeviceController
-	vowifi                    VoWiFiController
-	ussdSessions              ussdSessionStore
-	logs                      *loghub.Hub
-	assets                    fs.FS
-	indexHTML                 []byte
-	fileServer                http.Handler
-	logger                    *slog.Logger
-	secureCookies             bool
-	maxRequestBodyBytes       int64
-	startedAt                 time.Time
-	handler                   http.Handler
-	e911Sessions              *e911SessionManager
-	accessMu                  sync.RWMutex
-	access                    parsedAccessConfig
-	loginLimiter              *loginRateLimiter
-	extensions                *extensions.Manager
-	exportProxy               *exportproxy.Manager
-	developerEnabled          bool
-	updateRepository          string
-	updateToken               string
-	updateCheck               func(context.Context, string, string, string) (update.CheckResult, error)
-	updateApply               func(context.Context, *slog.Logger, update.Options, bool) (update.CheckResult, error)
-	updateRestart             func(*slog.Logger) error
-	updateMu                  sync.Mutex
-	updateApplying            bool
-	https                     *httpsmode.Manager
-	mcp                       *MCPHandlers
-	netTraffic                *liveNetTracker
-	hostStats                 *hostStatsSampler
-	publicIPMu                sync.RWMutex
-	publicIPs                 map[string]cachedPublicIP
-	lookupPublicIP            func(context.Context, string) (exportproxy.PublicIPInfo, error)
-	automaticTasks            *automaticTaskScheduler
-	smsSyncMu                 sync.Mutex
+	store               *store.Store
+	auth                *auth.Service
+	sso                 *sso.Service
+	ssoLimiter          *ssoRateLimiter
+	devices             DeviceController
+	vowifi              VoWiFiController
+	ussdSessions        ussdSessionStore
+	logs                *loghub.Hub
+	assets              fs.FS
+	indexHTML           []byte
+	fileServer          http.Handler
+	logger              *slog.Logger
+	secureCookies       bool
+	maxRequestBodyBytes int64
+	startedAt           time.Time
+	handler             http.Handler
+	e911Sessions        *e911SessionManager
+	accessMu            sync.RWMutex
+	access              parsedAccessConfig
+	loginLimiter        *loginRateLimiter
+	extensions          *extensions.Manager
+	exportProxy         *exportproxy.Manager
+	developerEnabled    bool
+	updateRepository    string
+	updateToken         string
+	updateCheck         func(context.Context, string, string, string) (update.CheckResult, error)
+	updateApply         func(context.Context, *slog.Logger, update.Options, bool) (update.CheckResult, error)
+	updateRestart       func(*slog.Logger) error
+	updateMu            sync.Mutex
+	updateApplying      bool
+	https               *httpsmode.Manager
+	mcp                 *MCPHandlers
+	netTraffic          *liveNetTracker
+	hostStats           *hostStatsSampler
+	publicIPMu          sync.RWMutex
+	publicIPs           map[string]cachedPublicIP
+	lookupPublicIP      func(context.Context, string) (exportproxy.PublicIPInfo, error)
+	automaticTasks      *automaticTaskScheduler
+	smsSyncMu           sync.Mutex
+	smsOtpRetentionMu   sync.Mutex // Serializes OTP policy changes with reads and pruning.
+	// qqBotBindMu 保护 qqBotBind：当前或最近一次 QQ 机器人接收方绑定。
+	qqBotBindMu sync.Mutex
+	qqBotBind   *qqBotBindSession
+	// qqBotConfigRevision is protected by qqBotBindMu and invalidates older binding drafts.
+	qqBotConfigRevision uint64
+	// qqBotBindWork 跟踪绑定期间启动的后台协程；StopQQBotBinding 据此等待其退出。
+	qqBotBindWork sync.WaitGroup
+	// qqBotWorkCtx 是这些协程的父 context，由 qqBotBindMu 保护，StopQQBotBinding 取消它。
+	qqBotWorkCtx              context.Context
+	qqBotWorkCancel           context.CancelFunc
+	qqBotStopping             bool            // 由 qqBotBindMu 保护：StopQQBotBinding 开始后为真。
 	esimSIMResetAttempted     map[string]bool // 由 smsSyncMu 保护；读取成功后允许下一次故障恢复。
 	smsStorageMu              sync.Mutex
 	smsStorage                map[string]device.SMSStorageUsage
@@ -107,6 +119,12 @@ type Server struct {
 	cellularDataEventOnce     sync.Once
 	cellularDataLifecycleOnce sync.Once
 	cellularData              *cellularDataRuntime
+	cellularAudio             cellularAudioInputs
+	voiceUploadsMu            sync.Mutex
+	voiceUploads              map[int64]context.CancelFunc
+	cellularIncoming          map[cellularIncomingKey]observedCellularIncomingCall
+	cellularSignals           map[string]*pendingCellularSignal
+	cellularDualPoll          map[string]time.Time
 }
 
 // New validates server dependencies, initializes services and middleware, and registers application routes.
@@ -230,7 +248,6 @@ type VoWiFiUnregisterController interface {
 
 type VoWiFiCallController interface {
 	Calls(string) ([]vowifi.Call, error)
-	DialCall(context.Context, string, string) (vowifi.Call, error)
 	AnswerCall(context.Context, string, string) (vowifi.Call, error)
 	HangupCall(context.Context, string, string) error
 }
@@ -699,11 +716,22 @@ func (s *Server) logUserOperation(next http.Handler) http.Handler {
 		s.logger.Log(r.Context(), level, message,
 			"category", operationPathCategory(r.URL.Path),
 			"event", "user.operation",
-			"operation", strings.TrimPrefix(r.URL.Path, "/api/"),
+			"operation", operationLogPath(r.URL.Path),
 			"outcome", outcome,
 			"status", status,
 		)
 	})
+}
+
+func operationLogPath(path string) string {
+	operation := strings.TrimPrefix(path, "/api/")
+	// Card routes include the SIM identifier even when the request fails.
+	parts := splitAPIPath(strings.Trim(operation, "/"))
+	if len(parts) >= 3 && parts[0] == "cards" {
+		parts[1] = "{iccid}"
+		return strings.Join(parts, "/")
+	}
+	return operation
 }
 
 func operationPathCategory(path string) string {

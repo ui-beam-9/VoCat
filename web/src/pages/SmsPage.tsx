@@ -5,18 +5,23 @@ import { SmsExportModal } from "../components/sms/SmsExportModal";
 import { ApiError, apiMessage } from "../api";
 import { Button, ErrorState, PageHeader, RefreshButton, Spinner, confirmDialog, message } from "../components/ui";
 import { usePolling } from "../lib/usePolling";
-import { cx } from "../lib/utils";
 import type { DeviceListItem, SMSMessage } from "../types";
 import {
   analyzeSmsEncoding,
   deriveThread,
-  filterThreads,
   groupMessagesByDay,
   sortMessages,
   sortThreads,
   type SmsActionTarget,
   type SmsThread,
 } from "../components/sms/smsText";
+import {
+  buildIccidPhoneLookup,
+  collectSubscriptionOptions,
+  filterThreadsBySubscriptionAndQuery,
+  resolveThreadHeaderMeta,
+  resolveThreadSubscription,
+} from "../components/sms/smsSubscription";
 import {
   deleteMessage,
   deleteThread,
@@ -29,6 +34,7 @@ import {
   type ThreadQuery,
 } from "../components/sms/smsApi";
 import { ContactList } from "../components/sms/ContactList";
+import { DeviceFilterList, type DeviceFilterOption } from "../components/devices/DeviceFilterList";
 import { ThreadPanel } from "../components/sms/ThreadPanel";
 import { NewSmsModal, type NewSmsPayload } from "../components/sms/NewSmsModal";
 import { tf, tl, useI18n } from "../lib/i18n";
@@ -39,12 +45,6 @@ const MOBILE_BREAKPOINT = 980;
 interface LoadError {
   message: string;
   status?: number;
-}
-
-interface DeviceFilterOption {
-  id: string;
-  label: string;
-  healthy: boolean;
 }
 
 function toLoadError(e: unknown): LoadError {
@@ -86,6 +86,7 @@ export default function SmsPage() {
   const [contactsError, setContactsError] = useState<LoadError | null>(null);
   const [contactsOkAt, setContactsOkAt] = useState<number | null>(null);
   const [selectedDevice, setSelectedDevice] = useState<string>(() => searchParams.get("device") || "all");
+  const [selectedSubscription, setSelectedSubscription] = useState<string>(() => searchParams.get("phone") || "all");
   const [selectedKey, setSelectedKey] = useState<string>(() => searchParams.get("contact") || "");
   const [searchQuery, setSearchQuery] = useState("");
   const [messages, setMessages] = useState<SMSMessage[]>([]);
@@ -106,6 +107,7 @@ export default function SmsPage() {
 
   // Refs mirroring the values read inside async flows (avoid stale closures).
   const deviceRef = useRef(selectedDevice);
+  const subscriptionRef = useRef(selectedSubscription);
   const keyRef = useRef(selectedKey);
   const contactsRef = useRef(contacts);
   const messagesRef = useRef(messages);
@@ -132,6 +134,7 @@ export default function SmsPage() {
 
   // Setter helpers keep state and its mirror ref in sync immediately.
   const setDevice = (d: string) => { deviceRef.current = d; setSelectedDevice(d); };
+  const setSubscription = (s: string) => { subscriptionRef.current = s; setSelectedSubscription(s); };
   const setKey = (k: string) => { keyRef.current = k; setSelectedKey(k); };
   const setContactsState = (c: SmsThread[]) => { contactsRef.current = c; setContacts(c); };
   const setMessagesState = (m: SMSMessage[]) => { messagesRef.current = m; setMessages(m); };
@@ -148,8 +151,20 @@ export default function SmsPage() {
     setContactsState(contactsRef.current.map((t) => (t.key === key && t.unread ? { ...t, unread: false } : t)));
   };
 
-  const filteredContacts = useMemo(() => filterThreads(contacts, searchQuery), [contacts, searchQuery]);
+  const iccidPhoneLookup = useMemo(() => buildIccidPhoneLookup(contacts), [contacts]);
+  const subscriptionOptions = useMemo(
+    () => collectSubscriptionOptions(contacts, t("未识别号码"), iccidPhoneLookup),
+    [contacts, iccidPhoneLookup, t],
+  );
+  const filteredContacts = useMemo(
+    () => filterThreadsBySubscriptionAndQuery(contacts, selectedSubscription, searchQuery, iccidPhoneLookup),
+    [contacts, selectedSubscription, searchQuery, iccidPhoneLookup],
+  );
   const activeThread = useMemo(() => contacts.find((t) => t.key === selectedKey) || null, [contacts, selectedKey]);
+  const threadHeaderMeta = useMemo(
+    () => resolveThreadHeaderMeta({ activeThread, selectedDevice, devices, iccidPhoneLookup }),
+    [activeThread, selectedDevice, devices, iccidPhoneLookup],
+  );
   const groups = useMemo(() => groupMessagesByDay(messages), [messages]);
   const composerInfo = useMemo(() => analyzeSmsEncoding(composer), [composer]);
   const composerLength = useMemo(() => Array.from(composer || "").length, [composer]);
@@ -169,12 +184,14 @@ export default function SmsPage() {
   const isUnread = (t: SmsThread) => t.unread;
 
   const syncQuery = useCallback(
-    (device: string, contactKey: string) => {
+    (device: string, contactKey: string, subscription: string = subscriptionRef.current) => {
       setSearchParams(
         (prev) => {
           const p = new URLSearchParams(prev);
           if (device && device !== "all") p.set("device", device);
           else p.delete("device");
+          if (subscription && subscription !== "all") p.set("phone", subscription);
+          else p.delete("phone");
           if (contactKey) p.set("contact", contactKey);
           else p.delete("contact");
           return p;
@@ -249,10 +266,11 @@ export default function SmsPage() {
       setDevicesOkAt(Date.now());
       if (deviceRef.current !== "all" && !list.some((d) => d.id === deviceRef.current)) {
         setDevice("all");
+        setSubscription("all");
         setKey("");
         setMessagesState([]);
         setHasMoreState(false);
-        syncQuery("all", "");
+        syncQuery("all", "", "all");
       }
       return true;
     } catch (e) {
@@ -366,15 +384,37 @@ export default function SmsPage() {
     [syncQuery],
   );
 
+  const selectSubscription = useCallback(
+    (raw: string) => {
+      const next = String(raw || "all").trim() || "all";
+      setSubscription(next);
+      const current = contactsRef.current.find((t) => t.key === keyRef.current) || null;
+      if (next !== "all" && current) {
+        const lookup = buildIccidPhoneLookup(contactsRef.current);
+        if (resolveThreadSubscription(current, lookup).id !== next) {
+          setKey("");
+          setMessagesState([]);
+          setHasMoreState(false);
+          setMessagesLoadingState(false);
+          syncQuery(deviceRef.current, "", next);
+          return;
+        }
+      }
+      syncQuery(deviceRef.current, keyRef.current, next);
+    },
+    [syncQuery],
+  );
+
   const selectDevice = useCallback(
     async (raw: string) => {
       const device = String(raw || "all").trim() || "all";
       setDevice(device);
+      setSubscription("all");
       setKey("");
       setMessagesState([]);
       setHasMoreState(false);
       setMessagesLoadingState(false);
-      syncQuery(device, "");
+      syncQuery(device, "", "all");
       const contactsList = await loadContacts(device, false);
       if (contactsList && deviceRef.current === device) {
         await resolveSelection(device, contactsList, { syncRoute: false, silent: false, scrollToBottom: false });
@@ -664,36 +704,9 @@ export default function SmsPage() {
           </div>
         ) : null}
         <div className="sms-main-layout">
-          {isDesktop ? (
-            <div className="flex flex-col border-r border-gray-100 dark:border-white/10">
-              <div className="border-b border-gray-100 p-4 dark:border-white/10">
-                <div className="text-xs font-bold uppercase tracking-wider text-gray-500">{t("设备")}</div>
-              </div>
-              <div className="space-y-1 overflow-auto p-3">
-                {deviceFilters.map((d) => (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => void selectDevice(d.id)}
-                    className={cx(
-                      "flex w-full items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left transition-all",
-                      selectedDevice === d.id
-                        ? "border-indigo-200 bg-indigo-50/70 dark:border-indigo-500/30 dark:bg-indigo-500/10"
-                        : "border-transparent hover:bg-gray-50/60 dark:hover:bg-white/5",
-                    )}
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-bold text-gray-800 dark:text-gray-100">{d.label}</div>
-                      <div className="truncate text-xs text-gray-400">{d.id === "all" ? t("汇总全部设备检测记录") : d.id}</div>
-                    </div>
-                    {d.id !== "all" ? (
-                      <span className={cx("h-2 w-2 rounded-full", d.healthy ? "bg-green-500" : "bg-red-500")} />
-                    ) : null}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          {isDesktop && (
+            <DeviceFilterList deviceFilters={deviceFilters} selectedDevice={selectedDevice} onSelect={(id) => void selectDevice(id)} />
+          )}
           {showContactColumn ? (
             <ContactList
               isMobile={isMobile}
@@ -701,6 +714,11 @@ export default function SmsPage() {
               selectedDevice={selectedDevice}
               deviceOptions={deviceSelectOptions}
               onSelectDevice={(id) => void selectDevice(id)}
+              selectedSubscription={selectedSubscription}
+              subscriptionOptions={subscriptionOptions}
+              totalThreadCount={contacts.length}
+              iccidPhoneLookup={iccidPhoneLookup}
+              onSelectSubscription={selectSubscription}
               searchQuery={searchQuery}
               onSearchChange={setSearch}
               loading={contactsLoading}
@@ -722,6 +740,7 @@ export default function SmsPage() {
               isDesktop={isDesktop}
               selectedDevice={selectedDevice}
               activeThread={activeThread}
+              headerMeta={threadHeaderMeta}
               canLoadMore={!!activeThread && hasMore}
               loadingMore={loadingMore}
               groups={groups}
